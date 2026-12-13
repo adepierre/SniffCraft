@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -32,6 +33,10 @@ MinecraftProxy::MinecraftProxy(
 {
     connection_state = ConnectionState::Handshake;
     compression_threshold = -1;
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    pending_compression_threshold = -1;
+    login_finished_options = 0;
+#endif
 
 #if PROTOCOL_VERSION > 765 /* > 1.20.4 */
     // If it's a version with transfer packet, store the callback
@@ -52,7 +57,7 @@ std::optional<std::string> MinecraftProxy::Start(const std::string& server_addre
     logger = std::make_shared<Logger>();
 
     std::shared_lock<std::shared_mutex> lock(Conf::conf_mutex);
-    const ProtocolCraft::Json::Value conf = Conf::LoadConf();
+    const Json::Value conf = Conf::LoadConf();
     if (conf.contains(Conf::replay_log_key) && conf[Conf::replay_log_key].get<bool>())
     {
         replay_logger = std::make_unique<ReplayModLogger>();
@@ -234,6 +239,10 @@ void MinecraftProxy::Handle(ServerboundClientIntentionPacket& packet)
     sniffcraft_hostname = packet.GetHostName();
     sniffcraft_port = packet.GetPort();
 #endif
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    // Remove the connection properties (host?key=value)
+    sniffcraft_hostname = sniffcraft_hostname.substr(0, sniffcraft_hostname.find('?'));
+#endif
     transmit_original_packet = false;
 
     const ConnectionState old_connection_state = connection_state;
@@ -257,12 +266,16 @@ void MinecraftProxy::Handle(ServerboundClientIntentionPacket& packet)
     replacement_intention_packet->SetIntention(packet.GetIntention());
     replacement_intention_packet->SetProtocolVersion(packet.GetProtocolVersion());
     std::string new_hostname = server_ip_;
-    const size_t old_hostname_strlen = strlen(packet.GetHostName().c_str());
     // Forge adds \0FML\0, \0FML2\0 or \0FML3\0 to the hostname
-    // strlen will only count the size until the fist \0
-    if (packet.GetHostName().size() > old_hostname_strlen)
+    // strlen will only count the size until the first \0
+    size_t old_hostname_length = strlen(packet.GetHostName().c_str());
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    // Remove the connection properties (host?key=value)
+    old_hostname_length = std::min(old_hostname_length, packet.GetHostName().find('?'));
+#endif
+    if (packet.GetHostName().size() > old_hostname_length)
     {
-        new_hostname += packet.GetHostName().substr(old_hostname_strlen);
+        new_hostname += packet.GetHostName().substr(old_hostname_length);
     }
     replacement_intention_packet->SetHostName(new_hostname);
     replacement_intention_packet->SetPort(server_port_);
@@ -278,6 +291,10 @@ void MinecraftProxy::Handle(ServerboundClientIntentionPacket& packet)
 void MinecraftProxy::Handle(ServerboundHelloPacket& packet)
 {
 #ifdef USE_ENCRYPTION
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    login_name = packet.GetName_();
+#endif
+
     if (authentifier == nullptr)
     {
         return;
@@ -292,6 +309,9 @@ void MinecraftProxy::Handle(ServerboundHelloPacket& packet)
     replacement_hello_packet->SetGameProfile(authentifier->GetPlayerDisplayName());
 #else
     replacement_hello_packet->SetName_(authentifier->GetPlayerDisplayName());
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    login_name = authentifier->GetPlayerDisplayName();
+#endif
 
 #if PROTOCOL_VERSION < 761 /* < 1.19.3 */
     ProfilePublicKey key;
@@ -326,18 +346,26 @@ void MinecraftProxy::Handle(ClientboundGameProfilePacket& packet)
 }
 #endif
 
+#if PROTOCOL_VERSION < 778 /* < 26.4 */
 void MinecraftProxy::Handle(ClientboundLoginCompressionPacket& packet)
 {
     compression_threshold = packet.GetCompressionThreshold();
 }
+#else
+void MinecraftProxy::Handle(ClientboundSetupCompressionPacket& packet)
+{
+    pending_compression_threshold = packet.GetCompressionThreshold();
+}
+#endif
 
 #if PROTOCOL_VERSION < 107 /* < 1.9 */
-void MinecraftProxy::Handle(ProtocolCraft::ClientboundPlayCompressionPacket& packet)
+void MinecraftProxy::Handle(ClientboundPlayCompressionPacket& packet)
 {
     compression_threshold = packet.GetThreshold();
 }
 #endif
 
+#if PROTOCOL_VERSION < 778 /* < 26.4 */
 void MinecraftProxy::Handle(ClientboundHelloPacket& packet)
 {
 #ifdef USE_ENCRYPTION
@@ -423,6 +451,83 @@ void MinecraftProxy::Handle(ClientboundHelloPacket& packet)
     throw std::runtime_error("Not authenticated");
 #endif
 }
+#else
+void MinecraftProxy::Handle(ClientboundKeyPacket& packet)
+{
+#ifdef USE_ENCRYPTION
+    if (authentifier == nullptr && packet.GetShouldAuthenticate())
+    {
+        std::cerr << "WARNING, trying to connect to a server with encryption enabled\n"
+            << "but impossible without being authenticated.\n"
+            << "Try changing Online to true in sniffcraft conf json file\n"
+            << "or check Authenticated in the GUI\n"
+            << std::endl;
+        throw std::runtime_error("Not authenticated");
+    }
+
+    transmit_original_packet = false;
+
+    pending_encrypter = std::make_unique<Botcraft::AESEncrypter>();
+    std::vector<unsigned char> client_key;
+    std::array<unsigned char, 32> signature;
+    std::string server_hash;
+    pending_encrypter->Init(packet.GetServerKey(), packet.GetServerId(), login_name, packet.GetSalt(), packet.GetShouldAuthenticate(),
+        client_key, signature, server_hash);
+
+    if (packet.GetShouldAuthenticate())
+    {
+        authentifier->JoinServer(server_hash);
+    }
+
+    std::shared_ptr<ServerboundKeyPacket> response_packet = std::make_shared<ServerboundKeyPacket>();
+    response_packet->SetClientKey(client_key);
+    response_packet->SetSignature(signature);
+
+    const std::vector<unsigned char> replacement_bytes = PacketToBytes(*response_packet);
+    server_connection.WriteData(replacement_bytes.data(), replacement_bytes.size());
+    // We don't log packet size as it's not really part of the network data
+    logger->Log(response_packet, connection_state, Endpoint::SniffcraftToServer, 0);
+#else
+    std::cerr << "WARNING, trying to connect to a server with encryption enabled\n" <<
+        "but sniffcraft was built without encryption support." << std::endl;
+    throw std::runtime_error("Not authenticated");
+#endif
+}
+
+void MinecraftProxy::Handle(ClientboundApplyOptionsPacket& packet)
+{
+#ifdef USE_ENCRYPTION
+    if (packet.GetOptions() != 0x01 || pending_encrypter == nullptr)
+    {
+        throw std::runtime_error("Unsupported Apply Options packet (options: " + std::to_string(packet.GetOptions()) + ")");
+    }
+    transmit_original_packet = false;
+
+    std::shared_ptr<ServerboundOptionsAppliedPacket> options_applied_packet = std::make_shared<ServerboundOptionsAppliedPacket>();
+    const std::vector<unsigned char> replacement_bytes = PacketToBytes(*options_applied_packet);
+    // Sent before applying the encryption
+    server_connection.WriteData(replacement_bytes.data(), replacement_bytes.size());
+
+    std::unique_ptr<DataProcessor> encryption_data_processor = std::make_unique<MinecraftEncryptionDataProcessor>(pending_encrypter);
+    server_connection.SetDataProcessor(encryption_data_processor);
+
+    // We don't log packet size as it's not really part of the network data
+    logger->Log(options_applied_packet, connection_state, Endpoint::SniffcraftToServer, 0);
+#else
+    throw std::runtime_error("Server asked to enable encryption but sniffcraft was built without encryption support");
+#endif
+}
+
+void MinecraftProxy::Handle(ClientboundLoginFinishedPacket& packet)
+{
+    if (packet.GetOptions() & 0x01)
+    {
+        throw std::runtime_error("Encryption enabled by Login Finished packet is not supported");
+    }
+
+    login_finished_options = packet.GetOptions();
+}
+#endif
 
 #if USE_ENCRYPTION && PROTOCOL_VERSION > 760 /* > 1.19.1/2 */
 void MinecraftProxy::Handle(ClientboundLoginPacket& packet)
@@ -563,6 +668,14 @@ void MinecraftProxy::Handle(ClientboundPlayerChatPacket& packet)
 void MinecraftProxy::Handle(ServerboundLoginAcknowledgedPacket& packet)
 {
     connection_state = ConnectionState::Configuration;
+
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    if (login_finished_options & 0x02)
+    {
+        compression_threshold = pending_compression_threshold;
+        pending_compression_threshold = -1;
+    }
+#endif
 }
 
 void MinecraftProxy::Handle(ServerboundFinishConfigurationPacket& packet)
@@ -584,6 +697,9 @@ void MinecraftProxy::Handle(ClientboundTransferConfigurationPacket& packet)
     std::shared_ptr<ClientboundTransferConfigurationPacket> replacement_transfer_packet = std::make_shared<ClientboundTransferConfigurationPacket>();
     replacement_transfer_packet->SetHost(sniffcraft_hostname);
     replacement_transfer_packet->SetPort(sniffcraft_port);
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    replacement_transfer_packet->SetProperties(packet.GetProperties());
+#endif
     const std::vector<unsigned char> replacement_bytes = PacketToBytes(*replacement_transfer_packet);
     client_connection.WriteData(replacement_bytes.data(), replacement_bytes.size());
     // We don't log packet size as it's not really part of the network data
@@ -597,6 +713,9 @@ void MinecraftProxy::Handle(ClientboundTransferPacket& packet)
     std::shared_ptr<ClientboundTransferPacket> replacement_transfer_packet = std::make_shared<ClientboundTransferPacket>();
     replacement_transfer_packet->SetHost(sniffcraft_hostname);
     replacement_transfer_packet->SetPort(sniffcraft_port);
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    replacement_transfer_packet->SetProperties(packet.GetProperties());
+#endif
     const std::vector<unsigned char> replacement_bytes = PacketToBytes(*replacement_transfer_packet);
     client_connection.WriteData(replacement_bytes.data(), replacement_bytes.size());
     // We don't log packet size as it's not really part of the network data

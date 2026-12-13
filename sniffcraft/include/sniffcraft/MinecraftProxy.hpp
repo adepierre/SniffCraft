@@ -12,6 +12,9 @@
 namespace Botcraft
 {
     class Authentifier;
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    class AESEncrypter;
+#endif
 }
 #endif
 
@@ -51,11 +54,21 @@ private:
 #if PROTOCOL_VERSION < 764 /* < 1.20.2 */
     virtual void Handle(ProtocolCraft::ClientboundGameProfilePacket& packet) override;
 #endif
+#if PROTOCOL_VERSION < 778 /* < 26.4 */
     virtual void Handle(ProtocolCraft::ClientboundLoginCompressionPacket& packet) override;
+#else
+    virtual void Handle(ProtocolCraft::ClientboundSetupCompressionPacket& packet) override;
+#endif
 #if PROTOCOL_VERSION < 107 /* < 1.9 */
     virtual void Handle(ProtocolCraft::ClientboundPlayCompressionPacket& packet) override;
 #endif
+#if PROTOCOL_VERSION < 778 /* < 26.4 */
     virtual void Handle(ProtocolCraft::ClientboundHelloPacket& packet) override;
+#else
+    virtual void Handle(ProtocolCraft::ClientboundKeyPacket& packet) override;
+    virtual void Handle(ProtocolCraft::ClientboundApplyOptionsPacket& packet) override;
+    virtual void Handle(ProtocolCraft::ClientboundLoginFinishedPacket& packet) override;
+#endif
 #if USE_ENCRYPTION && PROTOCOL_VERSION > 760 /* > 1.19.1/2 */
     virtual void Handle(ProtocolCraft::ClientboundLoginPacket& packet) override;
     virtual void Handle(ProtocolCraft::ServerboundChatPacket& packet) override;
@@ -92,12 +105,20 @@ private:
     ProtocolCraft::ConnectionState connection_state;
     bool transmit_original_packet;
     int compression_threshold;
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    int pending_compression_threshold;
+    unsigned char login_finished_options;
+#endif
 #ifdef USE_ENCRYPTION
     std::unique_ptr<Botcraft::Authentifier> authentifier;
 #if PROTOCOL_VERSION > 760 /* > 1.19.1/2 */
     Botcraft::LastSeenMessagesTracker chat_context;
     ProtocolCraft::UUID chat_session_uuid;
     int message_sent_index;
+#endif
+#if PROTOCOL_VERSION > 777 /* > 26.3 */
+    std::string login_name;
+    std::unique_ptr<Botcraft::AESEncrypter> pending_encrypter;
 #endif
 #endif
 };
